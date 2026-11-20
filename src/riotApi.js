@@ -129,7 +129,7 @@ export const riotApi = {
   getMasteries(regionKey, puuid) {
     return riotFetch(
       hosts(regionKey).region,
-      `/lol/champion-mastery/v4/champion-masteries/by-puuid/${puuid}/top?count=5`,
+      `/lol/champion-mastery/v4/champion-masteries/by-puuid/${puuid}/top?count=9`,
     );
   },
 
