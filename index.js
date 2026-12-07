@@ -54,15 +54,7 @@ const ipLimiter = rateLimit({
   handler: sendRateLimit,
 });
 
-// Общий лимит на весь сервер под dev-ключ Riot (100 запросов / 2 минуты)
-const riotLimiter = rateLimit({
-  windowMs: 2 * 60 * 1000,
-  limit: 100,
-  keyGenerator: () => "riot",
-  standardHeaders: false,
-  legacyHeaders: false,
-  handler: sendRateLimit,
-});
+// Общий лимит под dev-ключ Riot считается в src/riotApi.js по реальным обращениям к Riot
 
 // Проверка параметров по белому списку до обращения к Riot
 const PUUID_RE = /^[A-Za-z0-9_-]{78}$/;
@@ -102,11 +94,12 @@ const routes = {
 };
 
 const riot = express.Router();
-riot.use(ipLimiter, riotLimiter);
+riot.use(ipLimiter);
 
+// Методы riotApi отдают готовую JSON-строку (из кеша или от Riot) — не разбираем её заново
 for (const [path, handler] of Object.entries(routes)) {
   riot.get(path, validateParams, async (req, res) => {
-    res.json(await handler(req.params));
+    res.type("json").send(await handler(req.params));
   });
 }
 

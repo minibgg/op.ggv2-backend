@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { cacheGet, cacheSet } from "./cache.js";
 
 // Ключ живёт только на сервере и уходит в Riot заголовком, а не в URL
 const API_KEY = process.env.RIOT_API_KEY;
@@ -64,27 +65,99 @@ function toRiotError(res) {
   return createRiotError(502, "SERVER", "Ошибка на стороне Riot");
 }
 
-// Единая точка запросов к Riot: ключ, таймаут и проверка статуса
-async function riotFetch(host, path, { timeout = 8000 } = {}) {
+// Лимит dev-ключа Riot: 100 запросов за 2 минуты на весь сервер.
+// Считаем только реальные обращения к Riot: ответы из кеша и отклонённые
+// валидацией запросы бюджет не тратят.
+const RIOT_LIMIT = 100;
+const RIOT_WINDOW_MS = 2 * 60 * 1000;
+const riotCalls = []; // время последних обращений, от старых к новым
+
+function takeRiotSlot() {
+  const now = Date.now();
+  while (riotCalls.length && riotCalls[0] <= now - RIOT_WINDOW_MS) {
+    riotCalls.shift();
+  }
+  if (riotCalls.length >= RIOT_LIMIT) {
+    const retryAfter = Math.max(
+      1,
+      Math.ceil((riotCalls[0] + RIOT_WINDOW_MS - now) / 1000),
+    );
+    throw createRiotError(
+      429,
+      "RATE_LIMIT",
+      "Слишком много запросов. Подожди и повтори.",
+      String(retryAfter),
+    );
+  }
+  riotCalls.push(now);
+}
+
+// Запрос к Riot: ключ, таймаут и проверка статуса. Возвращает тело как JSON-строку.
+// notFound: что вернуть вместо ошибки на 404 (undefined — бросить NOT_FOUND)
+async function requestRiot(host, path, notFound) {
   let res;
+  let body;
   try {
     res = await fetch(`https://${host}${path}`, {
       headers: { "X-Riot-Token": API_KEY ?? "" },
-      signal: AbortSignal.timeout(timeout),
+      signal: AbortSignal.timeout(8000),
     });
+    if (res.ok) body = await res.text();
   } catch {
     throw createRiotError(504, "NETWORK", "Riot API не отвечает");
   }
 
+  if (res.status === 404 && notFound !== undefined) return notFound;
   if (!res.ok) throw toRiotError(res);
-  return res.json();
+  return body;
 }
+
+// Одинаковые запросы, которые идут одновременно, делят один вызов Riot
+const inflight = new Map();
+
+// Единая точка запросов к Riot: кеш, лимит и сам запрос.
+// ttl — сколько миллисекунд хранить ответ в кеше. Ошибки не кешируются.
+function riotFetch(host, path, { ttl, notFound } = {}) {
+  const key = host + path;
+
+  const cached = cacheGet(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+  if (inflight.has(key)) return inflight.get(key);
+
+  try {
+    takeRiotSlot();
+  } catch (err) {
+    return Promise.reject(err);
+  }
+
+  const promise = requestRiot(host, path, notFound)
+    .then((body) => {
+      cacheSet(key, body, ttl);
+      return body;
+    })
+    .finally(() => inflight.delete(key));
+  inflight.set(key, promise);
+  return promise;
+}
+
+// Сроки жизни кеша по типам данных
+const MINUTE = 60 * 1000;
+const TTL = {
+  account: 60 * MINUTE, // Riot ID меняется редко
+  summoner: 10 * MINUTE, // уровень и иконка
+  rank: 2 * MINUTE,
+  masteries: 10 * MINUTE,
+  matchIds: 2 * MINUTE,
+  match: Infinity, // завершённый матч не меняется
+  live: 20 * 1000,
+};
 
 export const cleanRiotId = (value) =>
   value.replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u2026\u2029\u202A-\u202E\u2066-\u2069]/g, "").trim();
 
 const hosts = (regionKey) => regionToCluster[regionKey];
 
+// Все методы возвращают тело ответа Riot как JSON-строку
 export const riotApi = {
   getAccount(regionKey, gameName, tagLine) {
     const cleanName = cleanRiotId(gameName);
@@ -94,6 +167,7 @@ export const riotApi = {
     return riotFetch(
       hosts(regionKey).cluster,
       `/riot/account/v1/accounts/by-riot-id/${encodeURIComponent(cleanName)}/${encodeURIComponent(cleanTag)}`,
+      { ttl: TTL.account },
     );
   },
 
@@ -101,6 +175,7 @@ export const riotApi = {
     return riotFetch(
       hosts(regionKey).region,
       `/lol/summoner/v4/summoners/by-puuid/${puuid}`,
+      { ttl: TTL.summoner },
     );
   },
 
@@ -109,6 +184,7 @@ export const riotApi = {
     return riotFetch(
       hosts(regionKey).cluster,
       `/lol/match/v5/matches/by-puuid/${puuid}/ids`,
+      { ttl: TTL.matchIds },
     );
   },
 
@@ -116,6 +192,7 @@ export const riotApi = {
     return riotFetch(
       hosts(regionKey).cluster,
       `/lol/match/v5/matches/${matchId}`,
+      { ttl: TTL.match },
     );
   },
 
@@ -123,6 +200,7 @@ export const riotApi = {
     return riotFetch(
       hosts(regionKey).region,
       `/lol/league/v4/entries/by-puuid/${puuid}`,
+      { ttl: TTL.rank },
     );
   },
 
@@ -130,19 +208,16 @@ export const riotApi = {
     return riotFetch(
       hosts(regionKey).region,
       `/lol/champion-mastery/v4/champion-masteries/by-puuid/${puuid}/top?count=9`,
+      { ttl: TTL.masteries },
     );
   },
 
-  async getLiveGame(regionKey, puuid) {
-    try {
-      return await riotFetch(
-        hosts(regionKey).region,
-        `/lol/spectator/v5/active-games/by-summoner/${puuid}`,
-      );
-    } catch (err) {
-      // 404 здесь не ошибка: игрок просто не в матче
-      if (err.kind === "NOT_FOUND") return null;
-      throw err;
-    }
+  // 404 здесь не ошибка: игрок просто не в матче, отвечаем null (тоже кешируется)
+  getLiveGame(regionKey, puuid) {
+    return riotFetch(
+      hosts(regionKey).region,
+      `/lol/spectator/v5/active-games/by-summoner/${puuid}`,
+      { ttl: TTL.live, notFound: "null" },
+    );
   },
 };
